@@ -1,0 +1,14 @@
+# Dependencias do painel. No Linux sao so estas; no Windows entram as do audio, volume e midia.
+psutil>=5.9
+
+# --- Windows ---------------------------------------------------------------------------
+# loopback do WASAPI pro visualizador de audio (o parec do Linux)
+pyaudiowpatch>=0.2.12; sys_platform == "win32"
+numpy>=1.24; sys_platform == "win32"
+# volume e mudo da saida padrao (o pactl do Linux)
+pycaw>=20240210; sys_platform == "win32"
+# "tocando agora" pelo GSMTC (o MPRIS do Linux); winsdk ja traz o WinRT
+winsdk>=1.0.0b10; sys_platform == "win32"
+# temperatura e consumo de CPU/disco pela DLL do LibreHardwareMonitor (ver sensores.py).
+# A tarefa do coletor roda como administrador: sem elevacao a leitura volta vazia.
+pythonnet>=3.0.3; sys_platform == "win32"

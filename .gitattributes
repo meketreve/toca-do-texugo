@@ -1,0 +1,13 @@
+# Fim de linha: o repo guarda LF (o painel roda no Linux tambem) e o checkout
+# no Windows ganha CRLF onde e nativo.
+* text=auto eol=lf
+
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Binarios
+*.woff2 binary
+*.png binary
+*.jpg binary
+*.ico binary

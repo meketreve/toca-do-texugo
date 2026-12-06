@@ -1,8 +1,15 @@
-"""Status do cliente OneDrive (abraunegg/onedrive) pro painel.
+"""Status do OneDrive pro painel: o cliente abraunegg no Linux, o app da Microsoft no Windows.
 
-Tudo local: acompanha o journal do servico `onedrive` em tempo real (estado da sync,
-uploads/downloads, erros) e le a cota com `onedrive --display-quota` de hora em hora
+Linux (abraunegg/onedrive): acompanha o journal do servico `onedrive` em tempo real (estado
+da sync, uploads/downloads, erros) e le a cota com `onedrive --display-quota` de hora em hora
 (o proprio cliente renova o token nessa chamada; este modulo nunca le nem escreve o token).
+
+Windows (app da Microsoft): nao tem journal nem comando de cota. O que da pra saber sozinho e
+se o OneDrive.exe esta rodando, quanto tem na pasta local e quando o arquivo mudou pela ultima
+vez. A cota da nuvem exigiria a Graph API (token e app registrado), entao fica fora: o card
+mostra a pasta local e o estado, sem a barra da nuvem.
+
+Nos dois casos o formato entregue ao painel e o mesmo (ver `OneDrive.state`).
 """
 import json
 import os
@@ -12,10 +19,13 @@ import threading
 import time
 from pathlib import Path
 
+import plataforma
+
 CONFIG = Path.home() / ".config/onedrive/config"
-QUOTA_CACHE = Path.home() / ".config/toca-do-texugo/onedrive-cota.json"  # sobrevive a reinicios do painel
+QUOTA_CACHE = plataforma.config_file("onedrive-cota.json")  # sobrevive a reinicios do painel
 QUOTA_EVERY = 3600  # --display-quota reescreve o token do cliente: pouca frequencia
 LOCAL_EVERY = 600
+WIN_EVERY = 15  # o app da Microsoft so diz "rodando/parado": perguntar de 15 em 15 s basta
 
 ACTIVITY = re.compile(
     r"^(?P<verb>Uploading new file|Uploading modified file|Uploading|Downloading file|Deleting item from Microsoft OneDrive|"
@@ -35,8 +45,105 @@ def _sync_dir():
     return str(Path.home() / "OneDrive")
 
 
-class OneDrive:
+def _scan(root):
+    """Tamanho e numero de arquivos da pasta, sem descer em pasta oculta."""
+    files = size = 0
+    for dirpath, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for n in names:
+            try:
+                size += os.lstat(os.path.join(dirpath, n)).st_size
+                files += 1
+            except OSError:
+                pass
+    return {"dir": root, "files": files, "size": size}
+
+
+class OneDriveWindows:
+    """O app da Microsoft: processo, pasta local e a ultima mudanca vista na pasta.
+
+    `status`: ok (rodando e sem mudanca recente), syncing (arquivo mudou nos ultimos 30 s),
+    stopped (processo fora do ar). A "cota" fica de fora -- a Graph API pediria um app
+    registrado no Azure, e um numero que o dono nao pode conferir nao vale a pena.
+    """
+
+    PROC = "OneDrive.exe"
+
     def __init__(self):
+        self.state = {"installed": False}
+        self._pasta = _sync_dir()
+        self._local = None
+        self._rodando = None
+        self._mudou_em = None
+        self._assinatura = None
+        if not Path(self._pasta).is_dir():
+            return  # nem instalado nem configurado: o card nao aparece
+        self.state = {"installed": True, "app": "windows"}
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _processo(self):
+        try:
+            import psutil
+
+            return any((p.info.get("name") or "").lower() == self.PROC.lower()
+                       for p in psutil.process_iter(["name"]))
+        except psutil.Error:
+            return None
+
+    def _assinatura_pasta(self):
+        """(mtime, quantidade) da pasta: barato o bastante pra rodar de 15 em 15 s."""
+        try:
+            st = os.stat(self._pasta)
+            qtd = sum(len(nomes) for _, _, nomes in os.walk(self._pasta))
+            return (st.st_mtime, qtd)
+        except OSError:
+            return None
+
+    def _loop(self):
+        prox_local = 0.0
+        while True:
+            agora = time.time()
+            self._rodando = self._processo()
+            assinatura = self._assinatura_pasta()
+            if assinatura is not None and assinatura != self._assinatura:
+                if self._assinatura is not None:
+                    self._mudou_em = agora
+                self._assinatura = assinatura
+            if agora >= prox_local:
+                prox_local = agora + LOCAL_EVERY
+                self._local = _scan(self._pasta)
+            self._publica()
+            time.sleep(WIN_EVERY)
+
+    def _publica(self):
+        if self._rodando is False:
+            status = "stopped"
+        elif self._mudou_em and time.time() - self._mudou_em < 30:
+            status = "syncing"
+        else:
+            status = "ok"
+        self.state = {
+            "installed": True,
+            "app": "windows",
+            "status": status,
+            "service": "running" if self._rodando else "stopped",
+            "last_sync": self._mudou_em,
+            "error": None,
+            "activity": [],
+            "quota": None,  # ver o docstring: a cota pediria a Graph API
+            "local": self._local,
+        }
+
+
+class OneDrive:
+    """Linux: abraunegg/onedrive pelo journal. Windows: o app da Microsoft (ver acima)."""
+
+    def __init__(self):
+        if plataforma.IS_WIN:
+            self._win = OneDriveWindows()
+            self._espelho = self._win
+            return
+        self._espelho = None
         self.state = {"installed": False}
         self._syncing_since = None
         self._last_sync = None
@@ -51,6 +158,19 @@ class OneDrive:
         self.state = {"installed": True}
         threading.Thread(target=self._follow, daemon=True).start()
         threading.Thread(target=self._poll, daemon=True).start()
+
+    @property
+    def state(self):
+        if self._espelho is not None:
+            return self._espelho.state
+        return self._estado
+
+    @state.setter
+    def state(self, valor):
+        if self._espelho is not None:
+            self._espelho.state = valor
+        else:
+            self._estado = valor
 
     # --- journal em tempo real ---
     def _follow(self):
@@ -108,7 +228,7 @@ class OneDrive:
                                           capture_output=True, text=True).stdout.strip()
             if now >= next_local:
                 next_local = now + LOCAL_EVERY
-                self._local = self._scan(_sync_dir())
+                self._local = _scan(_sync_dir())
             if now >= next_quota and self._active == "active":
                 next_quota = now + QUOTA_EVERY
                 q = self._read_quota()
@@ -120,19 +240,6 @@ class OneDrive:
                         pass
             self._publish()
             time.sleep(10)
-
-    @staticmethod
-    def _scan(root):
-        files = size = 0
-        for dirpath, dirs, names in os.walk(root):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
-            for n in names:
-                try:
-                    size += os.lstat(os.path.join(dirpath, n)).st_size
-                    files += 1
-                except OSError:
-                    pass
-        return {"dir": root, "files": files, "size": size}
 
     @staticmethod
     def _read_quota():
@@ -158,7 +265,7 @@ class OneDrive:
             status = "ok"
         else:
             status = "starting"
-        self.state = {
+        self._estado = {
             "installed": True,
             "status": status,
             "service": self._active,

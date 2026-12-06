@@ -29,7 +29,9 @@ import threading
 import time
 from pathlib import Path
 
-CEREBRO = Path.home() / ".config/toca-do-texugo/texugo-cerebro.json"
+import plataforma
+
+CEREBRO = plataforma.config_file("texugo-cerebro.json")
 
 DT = 0.01               # passo da simulacao (100 Hz)
 TAU_MEMBRANA = 0.02     # vazamento do potencial de membrana

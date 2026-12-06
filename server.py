@@ -5,12 +5,14 @@ Metricas: /api/stats (JSON, atualizado 1x/s por uma thread de coleta).
 OneDrive: campo "onedrive" do /api/stats (ver onedrive.py).
 Redes:    /api/redes, contadores do YouTube/Twitch/... (ver redes.py).
 Audio:    /api/audio, PCM s16le mono 24 kHz do monitor da saida padrao (o navegador faz a FFT).
-Atalhos:  POST /api/run/<id>, somente ids definidos em ~/.config/toca-do-texugo/atalhos.json.
+Atalhos:  POST /api/run/<id>, somente ids definidos no atalhos.json da pasta de config.
 Texugo:   /api/texugo, rede de spike com STDP que escolhe o comportamento do mascote (ver texugo.py).
+Capa:     /api/art, a imagem do "tocando agora" (no Windows a capa nao tem URL; ver plataforma.py).
+
+O que muda entre Linux e Windows mora em plataforma.py: pasta de config, interface de rede,
+temperaturas, volume, musica atual e o som do PC.
 """
 import json
-import os
-import select
 import shutil
 import subprocess
 import threading
@@ -21,6 +23,7 @@ from pathlib import Path
 
 import psutil
 
+import plataforma
 from agenda import Agenda
 from onedrive import OneDrive
 import redes
@@ -29,27 +32,13 @@ from texugo import Texugo
 
 HOST, PORT = "127.0.0.1", 8787
 BASE = Path(__file__).resolve().parent
-CONFIG = Path.home() / ".config/toca-do-texugo/atalhos.json"
-SETTINGS_FILE = Path.home() / ".config/toca-do-texugo/config.json"  # coisas da maquina (ver config.exemplo.json)
+CONFIG = plataforma.config_file("atalhos.json")
+SETTINGS_FILE = plataforma.config_file("config.json")  # coisas da maquina (ver config.exemplo.json)
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
-CLAUDE_USAGE = Path.home() / ".config/Claude/plan-usage-history.json"
+CLAUDE_USAGE = plataforma.caminho_claude()
 CLAUDE_WINDOWS = {"five_hour": ("fh", 5 * 3600), "week": ("sd", 7 * 86400)}
 CLAUDE_GAP = 3600  # buraco entre as duas amostras da virada: acima disso a estimativa nao vale
-AUDIO_RATE = 24000
-MPRIS = "org.mpris.MediaPlayer2"
-
-DEFAULT_SHORTCUTS = [
-    {"id": "vol_down", "label": "Volume −", "icon": "🔉", "cmd": ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"]},
-    {"id": "vol_up", "label": "Volume +", "icon": "🔊", "cmd": ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+5%"]},
-    {"id": "mute", "label": "Mudo", "icon": "🔇", "cmd": ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]},
-    {"id": "print", "label": "Print da tela", "icon": "📸", "cmd": ["gnome-screenshot"]},
-    {"id": "terminal", "label": "Terminal", "icon": "⌨️", "cmd": ["gnome-terminal"]},
-    {"id": "arquivos", "label": "Arquivos", "icon": "📁", "cmd": ["xdg-open", str(Path.home())]},
-    {"id": "steam", "label": "Steam", "icon": "🎮", "cmd": ["steam"]},
-    {"id": "monitor", "label": "Monitor do sistema", "icon": "📊", "cmd": ["gnome-system-monitor"]},
-    {"id": "sunshine", "label": "Painel Sunshine", "icon": "☀️", "cmd": ["xdg-open", "https://localhost:47990"]},
-    {"id": "lock", "label": "Bloquear tela", "icon": "🔒", "cmd": ["cinnamon-screensaver-command", "--lock"]},
-]
+AUDIO_RATE = plataforma.AUDIO_RATE
 
 
 def load_settings():
@@ -59,33 +48,22 @@ def load_settings():
         return {}
 
 
-def default_iface():
-    """Interface da rota padrao, pra nao precisar configurar a rede."""
-    try:
-        for line in Path("/proc/net/route").read_text().splitlines()[1:]:
-            f = line.split()
-            if f[1] == "00000000" and int(f[3], 16) & 2:
-                return f[0]
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
-
-
 SETTINGS = load_settings()
-NET_IFACE = SETTINGS.get("rede") or default_iface()
-DISKS = [(d["caminho"], d["nome"]) for d in SETTINGS.get("discos", [])] or [("/", "Sistema")]
+NET_IFACE = SETTINGS.get("rede") or plataforma.interface_padrao()
+DISKS = [(d["caminho"], d["nome"]) for d in SETTINGS.get("discos", [])] or plataforma.discos_padrao()
 CPU_TDP = SETTINGS.get("cpu_tdp_w")
 
 
 def load_shortcuts():
     if not CONFIG.exists():
         CONFIG.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG.write_text(json.dumps(DEFAULT_SHORTCUTS, ensure_ascii=False, indent=2) + "\n")
+        CONFIG.write_text(json.dumps(plataforma.atalhos_padrao(), ensure_ascii=False, indent=2) + "\n",
+                          encoding="utf-8")
     try:
-        items = json.loads(CONFIG.read_text())
+        items = json.loads(CONFIG.read_text(encoding="utf-8"))
         return [s for s in items if isinstance(s, dict) and s.get("id") and isinstance(s.get("cmd"), list)]
     except (OSError, ValueError):
-        return DEFAULT_SHORTCUTS
+        return plataforma.atalhos_padrao()
 
 
 def shortcut_sub(s):
@@ -95,9 +73,9 @@ def shortcut_sub(s):
     cmd = s.get("cmd") or []
     if not cmd:
         return ""
-    if os.path.basename(cmd[0]) == "xdg-open" and len(cmd) > 1:
-        return cmd[1].split("://", 1)[-1]
-    return os.path.basename(cmd[0])
+    if cmd[0] in ("xdg-open", "cmd", "explorer") and len(cmd) > 1:
+        return str(cmd[-1]).split("://", 1)[-1]
+    return Path(cmd[0]).name
 
 
 class GpuReader:
@@ -129,34 +107,6 @@ class GpuReader:
             time.sleep(5)
 
 
-class RaplReader:
-    """Consumo do pacote da CPU (W) pelo contador de energia RAPL. None se nao tiver permissao."""
-
-    ZONE = Path("/sys/class/powercap/intel-rapl:0")
-
-    def __init__(self):
-        self._last = None
-        try:
-            self._max = int((self.ZONE / "max_energy_range_uj").read_text())
-        except (OSError, ValueError):
-            self._max = None
-
-    def watts(self, now):
-        try:
-            e = int((self.ZONE / "energy_uj").read_text())
-        except (OSError, ValueError):
-            self._last = None
-            return None
-        prev, self._last = self._last, (e, now)
-        if prev is None:
-            return None
-        de = e - prev[0]
-        if de < 0 and self._max:  # contador deu a volta
-            de += self._max
-        dt = now - prev[1]
-        return de / 1e6 / dt if dt > 0 else None
-
-
 def _claude_reset(samples, key, length, now=None):
     """Estimativa de quando a janela zera, tirada do historico. None quando nao da pra dizer.
 
@@ -184,10 +134,11 @@ def _claude_reset(samples, key, length, now=None):
 class ClaudeUsage:
     """Uso dos limites do Claude (janela de 5 h e semanal), em %.
 
-    Sai do historico que o app de desktop grava sozinho em ~/.config/Claude: amostras
-    {"t": ms, "u": {"fh": 5h, "sd": semana}} a cada ~15 min enquanto o app esta aberto.
-    Nao tem API publica pra isso, entao o formato pode mudar; se faltar o arquivo ou a
-    leitura falhar, o campo fica None e o painel simplesmente nao mostra nada.
+    Sai do historico que o app de desktop grava sozinho (no Linux em ~/.config/Claude, no
+    Windows em %APPDATA%\\Claude): amostras {"t": ms, "u": {"fh": 5h, "sd": semana}} a cada
+    ~15 min enquanto o app esta aberto. Nao tem API publica pra isso, entao o formato pode
+    mudar; se faltar o arquivo ou a leitura falhar, o campo fica None e o painel simplesmente
+    nao mostra nada.
     """
 
     def __init__(self):
@@ -197,14 +148,14 @@ class ClaudeUsage:
     def read(self):
         try:
             mtime = CLAUDE_USAGE.stat().st_mtime
-        except OSError:
+        except (OSError, AttributeError):
             self.latest, self._mtime = None, None
             return
         if mtime == self._mtime:
             return
         self._mtime = mtime
         try:
-            samples = json.loads(CLAUDE_USAGE.read_text())["samples"]
+            samples = json.loads(CLAUDE_USAGE.read_text(encoding="utf-8"))["samples"]
             last = samples[-1]
             out = {"t": last["t"] / 1000}
             for name, (key, length) in CLAUDE_WINDOWS.items():
@@ -215,54 +166,28 @@ class ClaudeUsage:
             self.latest = None
 
 
-def _busctl(*args):
-    out = subprocess.run(["busctl", "--user", "-j", *args], capture_output=True, text=True, timeout=2)
-    return json.loads(out.stdout)["data"] if out.returncode == 0 and out.stdout else None
-
-
-def now_playing():
-    """Musica atual pelo MPRIS (Spotify, navegador, VLC...). Prefere quem esta tocando."""
-    names = _busctl("call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus", "ListNames") or [[]]
-    best = None
-    for name in (n for n in names[0] if n.startswith(MPRIS + ".")):
-        def prop(p):
-            return _busctl("get-property", name, "/org/mpris/MediaPlayer2", MPRIS + ".Player", p)
-        status = prop("PlaybackStatus")
-        if status not in ("Playing", "Paused"):
-            continue
-        meta = prop("Metadata") or {}
-        val = lambda k: (meta.get(k) or {}).get("data")
-        artist = val("xesam:artist")
-        info = {
-            "player": name[len(MPRIS) + 1:].split(".")[0],
-            "status": status,
-            "title": val("xesam:title") or "",
-            "artist": ", ".join(artist) if isinstance(artist, list) else (artist or ""),
-            "album": val("xesam:album") or "",
-            "art": val("mpris:artUrl") or "",
-            "length": (val("mpris:length") or 0) / 1e6,
-            "position": (prop("Position") or 0) / 1e6,
-        }
-        if status == "Playing":
-            return info
-        best = best or info
-    return best
-
-
 def _num(v):
     try:
         return float(v)
-    except ValueError:
+    except (TypeError, ValueError):
         return None
 
 
 class Collector:
+    """Coleta os numeros do painel 1x/s.
+
+    Cada fonte externa (volume, midia, lista de processos) roda no proprio try: uma excecao
+    numa delas matava a thread e o painel ficava congelado com os numeros da ultima leitura,
+    sem aviso nenhum. O erro da fonte fica em `self.erros` e o /api/stats leva junto, pra o
+    painel saber que o dado parou de chegar.
+    """
+
     def __init__(self):
         self.gpu = GpuReader()
-        self.rapl = RaplReader()
+        self.consumo = plataforma.ConsumoCPU()
         self.claude = ClaudeUsage()
         self.stats = {}
+        self.erros = {}
         self.procs = []
         self.volume = None
         self.media = None
@@ -270,24 +195,56 @@ class Collector:
         self._last_net = psutil.net_io_counters(pernic=True).get(NET_IFACE)
         self._last_disk = psutil.disk_io_counters()
         self._last_t = time.monotonic()
+        self._silencio = 0  # seguidas sem musica: a capa do Windows so e relida de vez em quando
         psutil.cpu_percent(percpu=True)
         threading.Thread(target=self._loop, daemon=True).start()
+        threading.Thread(target=self._loop_procs, daemon=True).start()
+
+    def _passo(self, nome, fn, padrao=None):
+        """Roda uma fonte externa sem derrubar a thread: o erro fica anotado e o valor antigo
+        do painel continua valendo ate a proxima leitura boa."""
+        try:
+            valor = fn()
+        except Exception as exc:  # noqa: BLE001 -- a coleta nunca morre por causa de uma fonte
+            self.erros[nome] = f"{exc.__class__.__name__}: {exc}"
+            return padrao
+        self.erros.pop(nome, None)
+        return valor
 
     def _loop(self):
+        """Um tick por segundo, de relogio: `sleep(1)` no fim do trabalho fazia o periodo virar
+        1 s + o custo da rodada e os numeros chegavam com 4 s de atraso."""
         tick = 0
+        prazo = time.monotonic()
         while True:
-            time.sleep(1)
+            prazo += 1
+            time.sleep(max(prazo - time.monotonic(), 0))
             tick += 1
             if tick % 30 == 1:
-                self.claude.read()
+                self._passo("claude", self.claude.read)
             if tick % 2 == 0:
-                self._sample_procs()
-                self._sample_volume()
-                self._sample_media()
-            try:
-                self.stats = self._sample()
-            except Exception as exc:  # nunca derrubar a thread de coleta
-                self.stats = {"error": str(exc)}
+                self.volume = self._passo("volume", plataforma.volume, self.volume)
+            self.media = self._passo("midia", plataforma.midia, self.media)
+            novo = self._passo("stats", self._sample)
+            if novo:  # leitura falhou: mantem a anterior visivel em vez de trocar por um erro
+                self.stats = novo
+
+    def _loop_procs(self):
+        """Lista de processos em thread propria: no Windows ler `memory_info` de ~330 processos
+        custa ~1,5 s, e na thread da coleta isso segurava o painel inteiro."""
+        while True:
+            self._passo("procs", self._sample_procs)
+            time.sleep(5)
+
+    def saude(self):
+        """Idade da ultima leitura boa, as fontes que estao falhando e por que os sensores
+        de hardware estao vazios. Vai no /api/stats pra o painel poder avisar."""
+        t = self.stats.get("t")
+        erros = dict(self.erros)
+        motivo = plataforma.LHM.diagnostico()
+        if motivo:
+            erros["sensores"] = motivo
+        return {"idade": round(time.time() - t, 1) if t else None, "erros": erros}
 
     def _sample(self):
         now = time.monotonic()
@@ -298,7 +255,6 @@ class Collector:
         freq = psutil.cpu_freq()
         vm = psutil.virtual_memory()
         sw = psutil.swap_memory()
-        temps = psutil.sensors_temperatures()
 
         net = psutil.net_io_counters(pernic=True).get(NET_IFACE)
         rx = tx = 0.0
@@ -322,22 +278,18 @@ class Collector:
             except OSError:
                 disks.append({"mount": mount, "label": label, "used": None, "total": None, "pct": None})
 
-        cpu_temp = None
-        for t in temps.get("coretemp", []):
-            if t.label.startswith("Package"):
-                cpu_temp = t.current
-        nvme = temps.get("nvme", [])
+        cpu_temp, nvme_temp = plataforma.temperaturas()
 
         return {
             "t": time.time(),
             "uptime": time.time() - psutil.boot_time(),
-            "load": os.getloadavg(),
-            "cpu": {"pct": sum(per) / len(per), "per": per, "freq": freq.current if freq else None,
-                    "temp": cpu_temp, "threads": len(per), "power": self.rapl.watts(now), "tdp": CPU_TDP},
+            "load": plataforma.load(),
+            "cpu": {"pct": sum(per) / len(per) if per else 0, "per": per, "freq": freq.current if freq else None,
+                    "temp": cpu_temp, "threads": len(per), "power": self.consumo.watts(now), "tdp": CPU_TDP},
             "mem": {"used": vm.total - vm.available, "total": vm.total, "pct": vm.percent,
                     "swap_used": sw.used, "swap_total": sw.total},
             "gpu": self.gpu.latest,
-            "nvme_temp": nvme[0].current if nvme else None,
+            "nvme_temp": nvme_temp,
             "disks": disks,
             "diskio": {"read": rd, "write": wr},
             "net": {"iface": NET_IFACE, "rx": rx, "tx": tx},
@@ -352,7 +304,13 @@ class Collector:
         seen = set()
         rows = []
         for p in psutil.process_iter(["name", "memory_info"]):
+            if p.pid == 0:  # Windows: "System Idle Process" e o tempo ocioso, nao um programa
+                continue
             seen.add(p.pid)
+            # `info` vem de `as_dict()`, que OMITE a chave quando o acesso e negado (processo
+            # protegido): `info["memory_info"]` estourava KeyError e derrubava a lista inteira.
+            # Por isso `get` e nao indexacao.
+            info = p.info or {}
             cached = self._proc_cache.get(p.pid)
             if cached is None:
                 self._proc_cache[p.pid] = p
@@ -360,32 +318,16 @@ class Collector:
                 continue
             try:
                 cpu = cached.cpu_percent(None) / ncpu
-                mem = p.info["memory_info"].rss if p.info["memory_info"] else 0
-                rows.append({"pid": p.pid, "name": p.info["name"] or "?", "cpu": cpu, "mem": mem})
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                memoria = info.get("memory_info")
+                rows.append({"pid": p.pid, "name": info.get("name") or "?", "cpu": cpu,
+                             "mem": memoria.rss if memoria else 0})
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 pass
         for pid in list(self._proc_cache):
             if pid not in seen:
                 del self._proc_cache[pid]
         rows.sort(key=lambda r: (r["cpu"], r["mem"]), reverse=True)
         self.procs = rows[:10]
-
-    def _sample_volume(self):
-        if not shutil.which("pactl"):
-            return
-        try:
-            vol = subprocess.run(["pactl", "get-sink-volume", "@DEFAULT_SINK@"], capture_output=True, text=True, timeout=2).stdout
-            mute = subprocess.run(["pactl", "get-sink-mute", "@DEFAULT_SINK@"], capture_output=True, text=True, timeout=2).stdout
-            pct = next((int(tok.rstrip("%")) for tok in vol.split() if tok.endswith("%")), None)
-            self.volume = {"pct": pct, "muted": "yes" in mute or "sim" in mute}
-        except (OSError, subprocess.SubprocessError, ValueError):
-            self.volume = None
-
-    def _sample_media(self):
-        try:
-            self.media = now_playing()
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-            self.media = None
 
 
 COLLECTOR = Collector()
@@ -402,11 +344,6 @@ def _sentidos():
 
 
 TEXUGO = Texugo(_sentidos)
-
-
-def monitor_source():
-    sink = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True, timeout=2).stdout.strip()
-    return sink + ".monitor" if sink else "@DEFAULT_MONITOR@"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -438,6 +375,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(arq.read_bytes())
 
+    def _send_art(self):
+        """Capa do "tocando agora" gravada em disco (no Windows a capa nao tem URL). O nome tem
+        a data do arquivo, entao pode ter cache longo: musica nova, nome novo."""
+        dados, tipo = plataforma.capa()
+        if not dados:
+            return self._send(404, '{"error":"not found"}')
+        self.send_response(200)
+        self.send_header("Content-Type", tipo)
+        self.send_header("Content-Length", str(len(dados)))
+        self.send_header("Cache-Control", "public, max-age=86400")
+        self.end_headers()
+        self.wfile.write(dados)
+
     def do_GET(self):
         if not self._host_ok():
             return self._send(403, '{"error":"host"}')
@@ -445,8 +395,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, (BASE / "index.html").read_bytes(), "text/html; charset=utf-8")
         if self.path.startswith("/fontes/"):
             return self._send_fonte(self.path[len("/fontes/"):])
+        if self.path.split("?", 1)[0] == "/api/art":
+            return self._send_art()
         if self.path == "/api/stats":
-            return self._send(200, json.dumps({**COLLECTOR.stats, "onedrive": ONEDRIVE.state}))
+            return self._send(200, json.dumps({**COLLECTOR.stats, "onedrive": ONEDRIVE.state,
+                                               "coleta": COLLECTOR.saude()}))
         if self.path == "/api/shortcuts":
             items = [{**{k: s.get(k) for k in ("id", "label", "icon")}, "sub": shortcut_sub(s)}
                      for s in load_shortcuts()]
@@ -487,39 +440,35 @@ class Handler(BaseHTTPRequestHandler):
         try:
             prov.finish_login(q.get("code", [""])[0], q.get("state", [""])[0])
         except Exception as exc:
-            return page(f"Deu erro ao trocar o código: {str(exc)[:200]}".replace("<", ""))
+            return page(f"Deu erro ao trocar o codigo: {str(exc)[:200]}".replace("<", ""))
         REDES.refresh_now("tiktok")
-        page("✅ TikTok conectado! Pode fechar esta aba; os números aparecem no painel em alguns segundos.")
+        page("TikTok conectado! Pode fechar esta aba; os numeros aparecem no painel em alguns segundos.")
 
     def _stream_audio(self):
-        # Um parec por cliente, vivo so enquanto o painel estiver lendo.
-        proc = subprocess.Popen(
-            ["parec", "-d", monitor_source(), "--format=s16le", f"--rate={AUDIO_RATE}", "--channels=1",
-             "--latency-msec=20", "--raw"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        # Uma fonte por cliente, viva so enquanto o painel estiver lendo (parec no Linux,
+        # WASAPI loopback no Windows -- o formato que sai e o mesmo nos dois).
+        try:
+            fonte = plataforma.audio_abre()
+        except Exception:
+            return self._send(503, '{"error":"audio"}')
         try:
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            fd = proc.stdout.fileno()
-            silence = bytes(AUDIO_RATE * 2 // 10)
-            while proc.poll() is None:
+            silencio = bytes(AUDIO_RATE * 2 // 10)
+            while True:
                 # Saida suspensa nao gera amostras: manda silencio pra perceber se o cliente saiu
-                if select.select([fd], [], [], 0.25)[0]:
-                    data = os.read(fd, 4096)
-                    if not data:
-                        break
-                else:
-                    data = silence
-                self.wfile.write(data)
+                data = fonte.ler(4096, 0.25)
+                if data is None:
+                    break
+                self.wfile.write(data if data else silencio)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
-            proc.kill()
-            proc.wait()
+            fonte.fechar()
 
     def do_POST(self):
         # Header customizado forca preflight CORS (que nunca aprovamos): outro site no
@@ -569,13 +518,18 @@ class Handler(BaseHTTPRequestHandler):
         if item is None:
             return self._send(404, '{"error":"atalho desconhecido"}')
         try:
-            subprocess.Popen(item["cmd"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+            plataforma.rodar(item["cmd"])
         except OSError as exc:
             return self._send(500, json.dumps({"error": str(exc)}))
         self._send(200, '{"ok":true}')
 
 
-if __name__ == "__main__":
+def main():
     load_shortcuts()
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    servidor = ThreadingHTTPServer((HOST, PORT), Handler)
+    servidor.daemon_threads = True  # Ctrl+C nao fica esperando cliente de audio
+    servidor.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

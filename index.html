@@ -1114,7 +1114,7 @@ try {
         <div class="io2" id="diskio"></div>
       </div>
       <div class="card od-card" id="od-card" hidden>
-        <div class="cores-head"><h2>OneDrive</h2><span class="od-status" id="od-status"></span></div>
+        <div class="cores-head"><h2 id="od-nome">OneDrive</h2><span class="od-status" id="od-status"></span></div>
         <div id="od-main"></div>
         <div class="od-act" id="od-act"></div>
       </div>
@@ -1690,8 +1690,9 @@ const GD_OD = { ok: "sincronizado", syncing: "sincronizando…", error: "erro na
                 offline: "sem conexão", stopped: "serviço parado", starting: "iniciando" };
 function gdOneDrive(o) {
   const box = document.getElementById("gd-od");
-  box.hidden = !o || !o.installed || !o.status;
+  box.hidden = !o || !o.installed;
   if (box.hidden) return;
+  if (!o.status) { box.innerHTML = ''; return; }  // instante entre abrir e a 1a leitura
   const txt = (GD_OD[o.status] || o.status) + (o.status === "ok" && o.last_sync ? " · " + agoS(o.last_sync) : "");
   const sw = o.status === "ok" || o.status === "syncing" ? "on" : o.status === "stopped" ? "" : "av";
   const q = o.quota;
@@ -1772,8 +1773,13 @@ function renderClaude(c, now) {
 function renderOneDrive(o) {
   const card = document.getElementById("od-card");
   card.hidden = !o || !o.installed;
-  if (card.hidden || !o.status) return;
-  document.getElementById("od-status").innerHTML = OD_STATUS[o.status](o.last_sync);
+  if (card.hidden) return;
+  // No Windows nao e o cliente abraunegg: e o app da Microsoft, sem journal e sem cota.
+  // O mesmo card serve aos dois (ver oneDrive no server); o titulo diz qual e.
+  document.getElementById("od-nome").textContent = o.app === "windows" ? "OneDrive (Windows)" : "OneDrive";
+  document.getElementById("od-status").innerHTML = o.status
+    ? OD_STATUS[o.status](o.last_sync)
+    : '<span class="i" style="color:var(--muted)">…</span>lendo';
   const q = o.quota, L = o.local;
   const localLine = L ? `<div class="od-local">Pasta local <b>${fmtBytes(L.size)}</b> · ${fmtN(L.files)} arquivos</div>` : "";
   document.getElementById("od-main").innerHTML = (q
@@ -1834,16 +1840,29 @@ function mediaProgress() {
   $("gnp-len").textContent = fmtMin(media.length);
 }
 
+/* Dado parado nao pode parecer dado vivo: o servidor manda a idade da ultima leitura boa em
+   `coleta`, e passando de 5 s o aviso aparece no mesmo lugar do "sem conexao". Quando o que
+   falta e o sensor de hardware (o LHM precisa de administrador), o aviso diz isso. */
+const SEM_CONEXAO = "sem conexão com o servidor do painel";
+function avisaConexao(parado, texto) {
+  const c = document.getElementById("conn");
+  c.textContent = texto;
+  c.classList.toggle("show", parado);
+  document.getElementById("conn-dot").classList.toggle("off", parado);
+}
+
 async function tick() {
   try {
     const r = await fetch("/api/stats", { cache: "no-store", signal: AbortSignal.timeout(8000) });
     const s = await r.json();
     if (s.cpu) render(s);
-    document.getElementById("conn").classList.remove("show");
-    document.getElementById("conn-dot").classList.remove("off");
+    const idade = (s.coleta && s.coleta.idade) || 0;
+    const sensor = s.coleta && s.coleta.erros && s.coleta.erros.sensores;
+    if (idade > 5) avisaConexao(true, `dados parados há ${Math.round(idade)} s`);
+    else if (sensor) avisaConexao(true, sensor);
+    else avisaConexao(false, SEM_CONEXAO);
   } catch (e) {
-    document.getElementById("conn").classList.add("show");
-    document.getElementById("conn-dot").classList.add("off");
+    avisaConexao(true, SEM_CONEXAO);
   }
 }
 

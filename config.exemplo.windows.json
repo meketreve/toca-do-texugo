@@ -1,0 +1,8 @@
+{
+  "rede": "",
+  "discos": [
+    { "caminho": "C:\\", "nome": "Sistema" }
+  ],
+  "cpu_tdp_w": null,
+  "monitor_virtual": "auto"
+}

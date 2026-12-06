@@ -16,9 +16,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-CONF = Path.home() / ".config/toca-do-texugo/redes.json"
-HIST = Path.home() / ".config/toca-do-texugo/redes-historico.json"
-TOKENS = Path.home() / ".config/toca-do-texugo/redes-tokens.json"  # tokens renovados automaticamente
+import plataforma
+
+CONF = plataforma.config_file("redes.json")
+HIST = plataforma.config_file("redes-historico.json")
+TOKENS = plataforma.config_file("redes-tokens.json")  # tokens renovados automaticamente
 HIST_DAYS = 30
 TRACKED = ("followers", "views", "likes")
 
@@ -203,7 +205,9 @@ def _tokens():
 
 
 def _save_tokens(data):
-    TOKENS.touch(mode=0o600, exist_ok=True)
+    TOKENS.parent.mkdir(parents=True, exist_ok=True)
+    if not plataforma.IS_WIN:  # no Windows o ACL da pasta faz esse papel; chmod nao existe
+        TOKENS.touch(mode=0o600, exist_ok=True)
     TOKENS.write_text(json.dumps(data))
 
 
@@ -361,10 +365,13 @@ def grava_config(mudancas):
     try:
         CONF.parent.mkdir(parents=True, exist_ok=True)
         tmp = CONF.with_suffix(".tmp")
+        # No Windows os.chmod so mexe no bit de somente-leitura e a pasta fica em
+        # %LOCALAPPDATA% (so do usuario): grava normal e troca de lugar.
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
-        os.chmod(tmp, 0o600)
+        if not plataforma.IS_WIN:
+            os.chmod(tmp, 0o600)
         tmp.replace(CONF)
     except OSError as exc:
         return f"não consegui gravar: {exc}"

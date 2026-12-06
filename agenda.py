@@ -22,8 +22,10 @@ import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
-CONF = Path.home() / ".config/toca-do-texugo/agenda.json"
-ITENS = Path.home() / ".config/toca-do-texugo/agenda-itens.json"
+import plataforma
+
+CONF = plataforma.config_file("agenda.json")
+ITENS = plataforma.config_file("agenda-itens.json")
 API = "https://api.telegram.org/bot"
 ESPERA = 50       # long polling: a chamada fica aberta esperando mensagem nova
 GUARDA_DIAS = 7   # item feito some da lista depois disso
@@ -116,7 +118,10 @@ class Agenda:
 
     def _grava(self):
         ITENS.parent.mkdir(parents=True, exist_ok=True)
-        ITENS.touch(mode=0o600, exist_ok=True)
+        if not plataforma.IS_WIN:
+            ITENS.touch(mode=0o600, exist_ok=True)
+        else:
+            ITENS.touch(exist_ok=True)
         ITENS.write_text(json.dumps({"offset": self._offset, "itens": self._itens}))
 
     # --- telegram ---

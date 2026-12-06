@@ -1,6 +1,6 @@
 # 🦡 Toca do Texugo
 
-Dashboard em tela cheia que roda num **monitor virtual** do Linux e é transmitido pro **tablet** com Sunshine + Moonlight. Mostra o hardware em tempo real, um visualizador que reage à música tocando, os números das redes sociais e tem um texugo em pixel art passeando por cima dos cards.
+Dashboard em tela cheia que roda num **monitor virtual** e é transmitido pro **tablet** com Sunshine + Moonlight. Mostra o hardware em tempo real, um visualizador que reage à música tocando, os números das redes sociais e tem um texugo em pixel art passeando por cima dos cards. Roda no Linux (monitor virtual do driver NVIDIA) e no Windows (driver IDD) — ver [No Windows](#no-windows).
 
 ![Toca do Texugo rodando no monitor virtual](docs/painel.png)
 
@@ -76,6 +76,7 @@ Dashboard em tela cheia que roda num **monitor virtual** do Linux e é transmiti
 
 - `server.py` coleta as métricas numa thread (1×/s), serve a página e só escuta em `127.0.0.1`
 - `index.html` é a página inteira (HTML, CSS e JS, sem dependências): gráficos em SVG, visualizador e mascote em canvas
+- `plataforma.py` isola o que muda entre Linux e Windows (áudio, volume, música, sensores, pastas)
 - `onedrive.py` acompanha o journal do serviço `onedrive` e lê a cota; nunca mexe no token do cliente
 - `redes.py` busca os números das redes em segundo plano, guarda o histórico diário e renova os tokens sozinho
 - `texugo.py` roda a rede de spike numa thread a 100 Hz e escolhe o comportamento do mascote
@@ -85,7 +86,7 @@ Dashboard em tela cheia que roda num **monitor virtual** do Linux e é transmiti
   e volta sozinho se o painel não subir
 - O painel se recarrega sozinho quando o `index.html` muda
 
-Pra mostrar a tela no tablet, usei o [**monitor-virtual-tablet**](https://github.com/meketreve/monitor-virtual-tablet): um monitor virtual na placa NVIDIA transmitido por uma segunda instância do Sunshine.
+Pra mostrar a tela no tablet, usei o [**monitor-virtual-tablet**](https://github.com/meketreve/monitor-virtual-tablet): um monitor virtual na placa NVIDIA transmitido por uma segunda instância do Sunshine. No Windows o equivalente é um driver IDD — ver [No Windows](#no-windows).
 
 ## Instalação
 
@@ -128,6 +129,125 @@ Precisa de Python 3 com `psutil`, `google-chrome`, `wmctrl`, `xrandr`, `curl`, `
 
 Depois de mudar `server.py`, `redes.py` ou `onedrive.py`: `systemctl --user restart toca-do-texugo.service`.
 Ou `bash atualizar-painel.sh`, que puxa o `main` e reinicia só se precisar (`--voltar` desfaz).
+
+## No Windows
+
+O painel também roda no Windows, com as mesmas páginas e o mesmo `index.html`. O que muda é de onde vêm os dados e como o monitor virtual e o Sunshine são montados — no Linux o monitor virtual é o `ConnectedMonitor` + `CustomEDID` do driver NVIDIA (`monitor-virtual-tablet`); no Windows é um driver IDD.
+
+```
+PC Windows
+ ├─ monitor físico (principal)
+ │    └─ Sunshine servico :47989 .......... Moonlight dos jogos
+ └─ monitor virtual (IDD, sempre ligado)
+      ├─ Chrome --app 127.0.0.1:8787 em tela cheia
+      └─ Sunshine "PC-Tablet" :48989 ....... Moonlight do tablet
+```
+
+### O que muda no código
+
+`plataforma.py` concentra as diferenças; o resto do código não sabe em que sistema está. O que não der pra ler volta `None` e o card mostra o traço, nunca um erro.
+
+| Linux | Windows |
+|---|---|
+| `parec` (monitor do sink) | WASAPI loopback (`pyaudiowpatch` + `numpy`), mesmo PCM s16le mono 24 kHz |
+| `pactl` volume/mudo | `pycaw` (Core Audio) |
+| MPRIS / `busctl` | WinRT GSMTC (`winsdk`); a capa vem como stream e é servida em `/api/art` |
+| `coretemp`, `nvme` + RAPL | `nvidia-smi` continua; CPU, disco e consumo vêm do **LibreHardwareMonitor** lido **pela DLL** (`sensores.py`, precisa de **administrador**) |
+| `/proc/net/route` | IP local pela rota padrão + `psutil.net_if_addrs` |
+| disco `/` | `C:\` |
+| OneDrive abraunegg (journal, `--display-quota`) | app da Microsoft: processo, tamanho/arquivos da pasta local; a cota exigiria a Graph API e fica de fora |
+| `~/.config/toca-do-texugo` | `%LOCALAPPDATA%\toca-do-texugo` |
+| `~/.config/Claude` | `%APPDATA%\Claude` |
+| `abrir-painel.sh` / `atualizar-painel.sh` | `abrir-painel.ps1` / `atualizar-painel.ps1` |
+| systemd (serviço do usuário) | Tarefas Agendadas no logon, com `pythonw` |
+
+Como o painel precisa de sessão gráfica, tudo roda na sessão do usuário — não como serviço.
+
+### Instalação
+
+Precisa de Python 3, Chrome (ou Edge), Sunshine e o [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver).
+
+```powershell
+# 1. Dependências (psutil + as de Windows, pelos markers do requirements.txt)
+winget install --id VirtualDrivers.Virtual-Display-Driver -e
+pip install -r requirements.txt
+
+# 2. Monitor virtual: copia os arquivos, escreve o vdd_settings.xml (1920x1080@60) e instala
+#    o driver. Precisa de um PowerShell COMO ADMINISTRADOR.
+.\instalar-monitor-virtual.ps1
+```
+
+Depois do driver, **posicione o monitor** em Configurações → Sistema → Vídeo (1920×1080, escala 100%, ao lado do principal) e confira o que o script vê:
+
+```powershell
+.\abrir-painel.ps1 -Ver
+```
+
+O `-Ver` mostra os monitores com posição e tamanho, a janela do painel e a tela escolhida. Para fixar a escolha (e não depender da detecção automática), copie `config.exemplo.windows.json` para `%LOCALAPPDATA%\toca-do-texugo\config.json` e ajuste:
+
+| Chave | Pra que serve | Sem ela |
+|---|---|---|
+| `monitor_virtual` | `{x,y,w,h}`, o nome (`\\.\DISPLAY3`) ou um pedaço da descrição — onde o painel abre | acha pelo driver IDD, senão o secundário de maior área |
+| `rede` | interface de rede dos gráficos | a da rota padrão |
+| `discos` | lista de `{caminho, nome}` | só `C:\` |
+| `cpu_tdp_w` | TDP da CPU pra barra de consumo | mostra só os watts |
+
+### Sunshine do tablet
+
+No Windows o `output_name` e o `stream_audio` são **globais** (não são por app), então uma instância só transmite um monitor. Como o Moonlight também serve os jogos, são duas instâncias:
+
+```powershell
+.\instalar-sunshine-tablet.ps1                      # se o driver já estiver instalado
+.\instalar-sunshine-tablet.ps1 -Dispositivo '{...}'  # ou passe o device_id na mão
+```
+
+Ele copia o Sunshine para `C:\Tools\Sunshine-Tablet`, escreve a config (`port = 48989`, `output_name` = monitor virtual, `stream_audio = disabled`, `controller = disabled`, `dd_configuration_option = ensure_active`) e cria a tarefa do logon. Depois:
+
+1. `https://localhost:48990` — crie usuário e senha **desta** instância (são separados da principal).
+2. No Moonlight do tablet, adicione o PC com a porta: `<IP>:48989`.
+3. Pareie com o PIN que aparecer em `https://localhost:48990`.
+
+O `device_id` do monitor virtual sai do log do Sunshine (`Currently available display devices`). Se o driver acabou de ser instalado, reinicie o serviço antes: `Restart-Service SunshineService`.
+
+`dd_configuration_option = ensure_active` liga o monitor virtual se ele estiver desligado, sem mexer nos físicos. **Não** use `ensure_only_display`: ele desliga os monitores físicos enquanto o tablet está conectado, o que não acontecia no Linux.
+
+### Abrir e manter de pé
+
+```powershell
+.\abrir-painel.ps1              # sobe o servidor e abre o Chrome no monitor virtual
+.\abrir-painel.ps1 -Forcar      # fecha e reabre a janela (o "destravar")
+.\abrir-painel.ps1 -Servidor    # só garante o servidor no ar
+.\instalar-tarefas.ps1          # tarefas do logon: servidor, painel (+2 min) e vigia (5 em 5 min)
+.\instalar-tarefas.ps1 -Ver     # estado das tarefas
+.\instalar-sensores.ps1         # sensores de hardware; PRECISA de PowerShell como administrador
+.\instalar-sensores.ps1 -Ver    # estado do coletor e a última leitura
+.\atualizar-painel.ps1          # puxa o main e reinicia só se mexeu em .py (-Voltar desfaz)
+```
+
+O `abrir-painel.ps1` é idempotente: se a janela já está no lugar certo, não faz nada — é isso que permite a tarefa do vigia rodar de 5 em 5 minutos sem piscar a tela.
+
+**Se o PowerShell recusar os `.ps1`** ("a execução de scripts foi desabilitada neste sistema"), a máquina está com `ExecutionPolicy` em `Restricted`. Não é bug do script: rode com bypass, ou libere a sessão.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\instalar-sensores.ps1
+# ou, uma vez por usuário, sem precisar de admin:
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+```
+
+Os que precisam de elevação (o `instalar-monitor-virtual.ps1` e o `instalar-sensores.ps1`) abrem a janela já como administrador:
+
+```powershell
+Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-NoExit','-File','D:\caminho\instalar-sensores.ps1'
+```
+
+### Pegadinhas do Windows
+
+- **CPU, disco e consumo** vêm do [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (MPL-2.0) **sem a interface dele aberta**: o `sensores.py` carrega a `LibreHardwareMonitorLib.dll` pelo pythonnet e serve um JSON em `127.0.0.1:8085`, que o `plataforma.py` consome. Temperatura e consumo de CPU só existem lendo MSR, e isso exige um driver de kernel — por isso a tarefa roda com **privilégio elevado** (`.\instalar-sensores.ps1`). Sem ele o painel mostra o traço, nunca um erro.
+- **A capa do "tocando agora"** no Windows não tem URL: é um stream. O `plataforma.py` grava em `%LOCALAPPDATA%\toca-do-texugo\capa.bin` e serve em `/api/art`, porque o `index.html` só aceita `http(s)` em `art`.
+- **Os `.ps1` são ASCII puro de propósito.** O PowerShell 5.1 lê arquivo sem BOM como ANSI e um travessão vira erro de sintaxe. Por isso não há acento nesses arquivos (nem nos comentários).
+- **Atualizar o driver da NVIDIA** com o VDD instalado pode bagunçar a prioridade dos monitores (tela preta no boot). Desinstale antes com `.\instalar-monitor-virtual.ps1 -Remover` e reinstale depois.
+- **Se o toque no tablet cair no monitor errado**, o plano B é `dd_configuration_option = ensure_only_display` só na instância do tablet (desliga os físicos enquanto ela transmite).
+- O `git` não vem no PATH do Windows por padrão; o `atualizar-painel.ps1` procura nos caminhos do Git for Windows e avisa se não achar (`winget install --id Git.Git -e`).
 
 ## Configurando as redes
 
@@ -218,6 +338,10 @@ python3 texugo.py 12 6
 | `~/.config/toca-do-texugo/texugo-cerebro.json` | pesos, limiares e idade do cérebro do texugo |
 | `~/.config/toca-do-texugo/onedrive-cota.json` | última cota lida do OneDrive (cache de 1 h) |
 | `~/.config/toca-do-texugo/chrome/` | perfil do Chrome do painel |
+| `~/.config/toca-do-texugo/capa.bin` | capa do "tocando agora" gravada do GSMTC (só no Windows) |
+| `~/.config/toca-do-texugo/painel.log` | log do launcher e do vigia (só no Windows) |
+
+No Windows a pasta é `%LOCALAPPDATA%\toca-do-texugo`, com os mesmos nomes de arquivo.
 
 ## Segurança
 
@@ -246,6 +370,7 @@ python3 texugo.py 12 6
 | `POST /api/texugo/modo` | troca entre `cerebro` e `instinto` (exige `X-Dash: 1`) |
 | `POST /api/texugo/esquecer` | zera o que o cérebro aprendeu (exige `X-Dash: 1`) |
 | `GET /api/version` | data do `index.html`, pra recarga automática |
+| `GET /api/art` | capa do "tocando agora" (no Windows, onde a capa do GSMTC não tem URL) |
 | `GET /tiktok/login` | inicia a autorização do TikTok |
 
 ## Licença

@@ -1,14 +1,25 @@
 ---
-updated: 2026-10-16
+updated: 2026-11-22
 tier: 2
 active: true
 ---
 
 # TODO
 
-## Agora
+## Agora — Windows (o que falta pro painel subir na parede)
 
-O que sobrou aqui depende de rodar e olhar, não de escrever código.
+- [ ] `.\instalar-monitor-virtual.ps1` num PowerShell **como administrador** (o UAC foi cancelado
+      duas vezes). Arquivos já estão em `C:\VirtualDisplayDriver`.
+- [ ] Configurações → Vídeo: monitor virtual à direita do principal, 1920×1080, escala 100%.
+      Depois `.\abrir-painel.ps1 -Ver` e fixar `monitor_virtual` no `config.json`
+- [ ] `Restart-Service SunshineService` + `.\instalar-sunshine-tablet.ps1` de novo (preenche o
+      `output_name` lendo o `device_id` do log)
+- [ ] `.\instalar-tarefas.ps1` (servidor, painel +2 min, vigia 5 em 5 min)
+- [ ] Teste no Moonlight: adicionar `IP:48989`, parear em `https://localhost:48990` (usuário e senha
+      SEPARADOS da instância principal), conferir o toque nos botões
+- [ ] Opcional: LibreHardwareMonitor como admin em `127.0.0.1:8085` pra CPU/disco/consumo
+
+## Depois
 
 - [ ] Na parede: escolher a tela e o tema, e conferir a **barra lateral nos três temas** pelo
       Moonlight (alvos de 48 px, item ativo e ponto de conexão; no Atual ela é nova)
@@ -17,15 +28,14 @@ O que sobrou aqui depende de rodar e olhar, não de escrever código.
 - [ ] Rodar o cérebro alguns dias e ver que personalidade aparece (ajustar o `ETA_STDP` — 0,004 —
       se ficar rápido ou lento demais)
 - [ ] Decidir se a tela de configuração por botões sai, agora que o editor de grade faz o mesmo
-
-## Depois
-
 - [ ] Decidir se atualiza o `docs/painel.png` (linha do Claude, temas novos, cérebro)
 - [ ] Se o `kick.com/api/v2` fechar, decidir o plano B (a API oficial não tem seguidores)
+- [ ] Se a segunda instância do Sunshine der problema, avaliar o fork Apollo (plano C)
 - [ ] Decidir se o `AGENTS.md` (cópia do `CLAUDE.md`) fica versionado ou vai pro `.gitignore`
 
 ## Concluído
 
+- [x] ~~Porta pro Windows: `plataforma.py`, `onedrive.py`, `server.py` e os seis `.ps1`~~ (2026-11-22)
 - [x] ~~"Tela do painel": layout e perfil numa lista só~~, e ~~carretel do Disco com giro suave~~
 - [x] ~~Tema Linha: os dois mockups como tema e dois perfis de medidores, Barlow vendorizada~~
 - [x] ~~Barra lateral nos três temas, no lugar do botão discreto de página~~

@@ -1,10 +1,19 @@
 __pycache__/
 *.pyc
 
-# Credenciais e dados privados: ficam em ~/.config/toca-do-texugo, nunca aqui
+# Credenciais e dados privados: ficam em ~/.config/toca-do-texugo (Linux) ou
+# %LOCALAPPDATA%\toca-do-texugo (Windows), nunca aqui
 redes.json
 redes-tokens.json
 redes-historico.json
+config.json
+atalhos.json
+agenda.json
+agenda-itens.json
+texugo-cerebro.json
+onedrive-cota.json
+capa.bin
+painel.log*
 *.pem
 *.key
 .env*
